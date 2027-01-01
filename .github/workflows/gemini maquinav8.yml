@@ -1,4 +1,4 @@
-name: maquinaV8
+name: Maquina V8 gemini
 
 on:
   workflow_dispatch:
@@ -32,10 +32,12 @@ env:
   BASE: "/tmp/maquinaV8"
   PERSIST_DIR: "/media/disco2/persist"
   BACKUP_BRANCH: "maquinaV8-backups"
+  NEEDRESTART_MODE: "a"
+  DEBIAN_FRONTEND: "noninteractive"
 
 jobs:
   maquinaV8:
-    name: maquinaV8
+    name: Maquina V8 gemini
     runs-on: ubuntu-latest
     timeout-minutes: 358
 
@@ -62,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq || true
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pciutils usbutils >/dev/null 2>&1 || true
+          sudo apt-get install -y -qq pciutils usbutils >/dev/null 2>&1 || true
           set +e
           {
             echo "===== uname -a ====="; uname -a
@@ -80,7 +82,7 @@ jobs:
       - name: "02 - Instalar Openbox, Xorg virtual, tint2, Thunar y temas"
         run: |
           set -euo pipefail
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          sudo apt-get install -y -qq --no-install-recommends \
             xvfb openbox tint2 thunar xterm feh \
             xfce4-panel xfce4-whiskermenu-plugin xfconf \
             dbus-x11 x11-utils x11-xserver-utils xdotool wmctrl scrot imagemagick \
@@ -156,7 +158,7 @@ jobs:
           cd /tmp/maquinaV8
           curl -fL -o freebuff.deb "https://freebuff.com/api/desktop/download/linux" \
             || curl -fL -o freebuff.deb "https://freebuff.ai/api/desktop/download/linux"
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/maquinaV8/freebuff.deb >/dev/null
+          sudo apt-get install -y -qq /tmp/maquinaV8/freebuff.deb >/dev/null
           FB_PKG="$(dpkg-query -W -f='${Package}\n' | grep -i freebuff | head -1)"
           BIN_REAL=""
           FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1)"
@@ -188,7 +190,7 @@ jobs:
       - name: "05 - Instalar GNOME Software con backend Flatpak y Flathub"
         run: |
           set -euo pipefail
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+          sudo apt-get install -y -qq \
             gnome-software gnome-software-plugin-flatpak flatpak >/dev/null
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           sudo flatpak update --appstream -y > /tmp/maquinaV8/logs/flatpak_appstream.log 2>&1 || true
@@ -196,9 +198,18 @@ jobs:
       - name: "06 - Instalar Google Chrome"
         run: |
           set -euo pipefail
+          sudo dpkg --configure -a || true
+          rm -f /tmp/maquinaV8/chrome.deb
           curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/maquinaV8/chrome.deb
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/maquinaV8/chrome.deb >/dev/null
+          dpkg-deb -I /tmp/maquinaV8/chrome.deb >/dev/null
+          if ! sudo apt-get install -y /tmp/maquinaV8/chrome.deb 2>&1 | tee /tmp/maquinaV8/logs/chrome_install.log; then
+            echo "Reintentando reparar dependencias de Chrome..."
+            sudo apt-get -f install -y 2>&1 | tee -a /tmp/maquinaV8/logs/chrome_install.log || true
+            sudo dpkg --configure -a 2>&1 | tee -a /tmp/maquinaV8/logs/chrome_install.log || true
+            sudo apt-get install -y /tmp/maquinaV8/chrome.deb 2>&1 | tee -a /tmp/maquinaV8/logs/chrome_install.log
+          fi
           sudo chmod 4755 /opt/google/chrome/chrome-sandbox || true
+          google-chrome --version | tee /tmp/maquinaV8/art/chrome_version.txt
 
       - name: "07 - Instalar Selkies (instalador oficial)"
         run: |
@@ -368,7 +379,7 @@ jobs:
           echo "$TMATE_SSH" > /tmp/maquinaV8/tmate_ssh.txt
 
           {
-            echo "## maquinaV8 encendida"
+            echo "## Maquina V8 gemini encendida"
             echo "| Dato | Valor |"
             echo "| --- | --- |"
             echo "| URL del escritorio | ${URL} |"
@@ -435,5 +446,5 @@ jobs:
           git -C "$WORK/repo" config user.name "github-actions[bot]"
           git -C "$WORK/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$WORK/repo" add -A
-          git -C "$WORK/repo" commit -m "backup maquinaV8 ${STAMP}" || true
+          git -C "$WORK/repo" commit -m "backup Maquina V8 gemini ${STAMP}" || true
           git -C "$WORK/repo" push -u origin "HEAD:${BACKUP_BRANCH}"
