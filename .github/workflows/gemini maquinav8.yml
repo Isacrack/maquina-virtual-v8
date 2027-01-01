@@ -6,7 +6,7 @@ on:
       duracion_minutos:
         description: "Minutos que la sesion queda encendida (1-350)"
         required: false
-        default: "300"
+        default: "30"
       disco2_gb:
         description: "Tamano maximo del segundo disco en GB"
         required: false
@@ -451,11 +451,13 @@ jobs:
         run: |
           set -uo pipefail
           MINS="${{ inputs.duracion_minutos }}"
-          case "$MINS" in ''|*[!0-9]*) MINS=300 ;; esac
+          case "$MINS" in ''|*[!0-9]*) MINS=30 ;; esac
           [ "$MINS" -gt 350 ] && MINS=350
           END=$(( $(date +%s) + MINS*60 ))
+          echo "Sesion activa por ${MINS} minutos. Crea /tmp/maquinaV8/stop para apagar antes."
           while [ "$(date +%s)" -lt "$END" ]; do
-            sleep 30
+            [ -f /tmp/maquinaV8/stop ] && { echo "Apagado solicitado."; break; }
+            sleep 15
             pgrep -x Xvfb >/dev/null || exit 1
           done
 
