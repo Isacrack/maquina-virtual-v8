@@ -151,24 +151,33 @@ jobs:
           opencode --version | tee /tmp/maquinaV8/art/opencode_version.txt
 
       - name: "04 - Instalar Freebuff (CLI oficial + escritorio)"
+        continue-on-error: true
         run: |
-          set -euo pipefail
+          set +e
+          LOG=/tmp/maquinaV8/logs/freebuff_install.log
+          : > "$LOG"
           sudo npm install -g freebuff@latest --no-fund --no-audit > /tmp/maquinaV8/logs/freebuff_npm.log 2>&1 || tail -20 /tmp/maquinaV8/logs/freebuff_npm.log
           freebuff -v > /tmp/maquinaV8/art/freebuff_version.txt 2>&1 || true
           cd /tmp/maquinaV8
           curl -fL -o freebuff.deb "https://freebuff.com/api/desktop/download/linux" \
-            || curl -fL -o freebuff.deb "https://freebuff.ai/api/desktop/download/linux"
-          sudo apt-get install -y /tmp/maquinaV8/freebuff.deb
+            || curl -fL -o freebuff.deb "https://freebuff.ai/api/desktop/download/linux" >>"$LOG" 2>&1
+          sudo apt-get install -y /tmp/maquinaV8/freebuff.deb >>"$LOG" 2>&1
+          if [ $? -ne 0 ]; then
+            sudo apt-get -f install -y >>"$LOG" 2>&1
+            sudo dpkg --configure -a >>"$LOG" 2>&1
+          fi
           FB_PKG="$(dpkg-query -W -f='${Package}\n' | grep -i freebuff | head -1)"
           BIN_REAL=""
-          FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1)"
-          if [ -n "${FB_DESKTOP:-}" ] && [ -r "$FB_DESKTOP" ]; then
-            for cand in $(awk -F'=' '/^Exec=/{print $2; exit}' "$FB_DESKTOP" | tr -d '"'); do
-              case "$cand" in -*) continue ;; esac
-              if [ -x "$cand" ]; then BIN_REAL="$cand"; break; fi
-            done
+          if [ -n "${FB_PKG:-}" ]; then
+            FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1)"
+            if [ -n "${FB_DESKTOP:-}" ] && [ -r "$FB_DESKTOP" ]; then
+              for cand in $(awk -F'=' '/^Exec=/{print $2; exit}' "$FB_DESKTOP" | tr -d '"'); do
+                case "$cand" in -*) continue ;; esac
+                if [ -x "$cand" ]; then BIN_REAL="$cand"; break; fi
+              done
+            fi
+            dpkg-L "$FB_PKG" 2>/dev/null | grep -E '\.png$' | head -1 > /tmp/maquinaV8/fb_icon.txt || true
           fi
-          dpkg-L "$FB_PKG" 2>/dev/null | grep -E '\.png$' | head -1 > /tmp/maquinaV8/fb_icon.txt || true
           sudo tee /usr/local/bin/freebuff-desktop > /dev/null <<EOF
           #!/bin/sh
           APP=""
@@ -186,6 +195,7 @@ jobs:
           exec "\$APP" "\$@"
           EOF
           sudo chmod +x /usr/local/bin/freebuff-desktop
+          tail -n 25 "$LOG"
 
       - name: "05 - Instalar GNOME Software con backend Flatpak y Flathub"
         run: |
@@ -471,7 +481,7 @@ jobs:
           git -C "$WORK/repo" commit -m "backup Maquina V8 gemini ${STAMP}" || true
           git -C "$WORK/repo" push -u origin "HEAD:${BACKUP_BRANCH}"
 
-      - name: "15 - Generar informe TXT de diagnostico para pegar"
+      - name: "15 - Generar informe TXT y publicar enlace"
         if: always()
         continue-on-error: true
         run: |
@@ -509,7 +519,30 @@ jobs:
               echo ""
             done
           } > "$OUT"
-          echo "Archivo generado: $OUT ($(wc -c < "$OUT") bytes)"
-          echo "=== COPIA DESDE AQUI ==="
-          cat "$OUT"
-          echo "=== FIN COPIA ==="
+
+          WORK="/tmp/maquinaV8/diag_push"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          if git clone --depth=1 --branch "${BACKUP_BRANCH}" "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$WORK/repo" 2>/dev/null || {
+            git clone --depth=1 "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$WORK/repo" &&
+            git -C "$WORK/repo" checkout --orphan "${BACKUP_BRANCH}" &&
+            git -C "$WORK/repo" rm -rf . 2>/dev/null || true
+          }; then
+            mkdir -p "$WORK/repo/diagnosticos"
+            FILE_NAME="informe_run_${GITHUB_RUN_ID:-0}.txt"
+            cp -f "$OUT" "$WORK/repo/diagnosticos/${FILE_NAME}"
+            git -C "$WORK/repo" config user.name "github-actions[bot]"
+            git -C "$WORK/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$WORK/repo" add -A
+            git -C "$WORK/repo" commit -m "diagnostico run ${GITHUB_RUN_ID:-0}" || true
+            if git -C "$WORK/repo" push -u origin "HEAD:${BACKUP_BRANCH}"; then
+              RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${BACKUP_BRANCH}/diagnosticos/${FILE_NAME}"
+              BLOB_URL="https://github.com/${GITHUB_REPOSITORY}/blob/${BACKUP_BRANCH}/diagnosticos/${FILE_NAME}"
+              echo "TXT RAW URL:  ${RAW_URL}"
+              echo "TXT BLOB URL: ${BLOB_URL}"
+              {
+                echo "## Informe TXT de diagnostico"
+                echo "- Raw: ${RAW_URL}"
+                echo "- GitHub: ${BLOB_URL}"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
