@@ -161,12 +161,21 @@ jobs:
           ls -lh freebuff.deb
           file freebuff.deb
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/maquinaV8/freebuff.deb 2>&1 | tee /tmp/maquinaV8/logs/freebuff_apt.log
-          FB_PKG="$(dpkg-query -W -f='${Package}\n' | grep -i freebuff | head -1)"
+          FB_PKG="$(dpkg-query -W -f='${Package}\n' | grep -i freebuff | head -1 || true)"
+          if [ -z "$FB_PKG" ]; then
+            echo "Freebuff Desktop package was not registered by dpkg" >&2
+            exit 1
+          fi
           BIN_REAL=""
-          FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1)"
+          FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1 || true)"
           if [ -n "${FB_DESKTOP:-}" ] && [ -r "$FB_DESKTOP" ]; then
             for cand in $(awk -F'=' '/^Exec=/{print $2; exit}' "$FB_DESKTOP" | tr -d '"'); do
               case "$cand" in -*) continue ;; esac
+              if [ -x "$cand" ]; then BIN_REAL="$cand"; break; fi
+            done
+          fi
+          if [ -z "$BIN_REAL" ]; then
+            for cand in /opt/Freebuff/freebuff /opt/Freebuff/Freebuff /opt/Freebuff/freebuff-desktop; do
               if [ -x "$cand" ]; then BIN_REAL="$cand"; break; fi
             done
           fi
