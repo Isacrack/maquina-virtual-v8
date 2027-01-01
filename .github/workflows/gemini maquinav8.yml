@@ -1,0 +1,439 @@
+name: maquinaV8
+
+on:
+  workflow_dispatch:
+    inputs:
+      duracion_minutos:
+        description: "Minutos que la sesion queda encendida (1-350)"
+        required: false
+        default: "300"
+      disco2_gb:
+        description: "Tamano maximo del segundo disco en GB"
+        required: false
+        default: "20"
+      guardar_progreso:
+        description: "Guardar ~/Persistente en maquinaV8-backups al terminar"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maquinaV8
+  cancel-in-progress: false
+
+env:
+  DISPLAY: ":99"
+  XVFB_RES: "1280x720x24"
+  SELKIES_PORT: "8080"
+  ACCESS_USER: "ubuntu"
+  BASE: "/tmp/maquinaV8"
+  PERSIST_DIR: "/media/disco2/persist"
+  BACKUP_BRANCH: "maquinaV8-backups"
+
+jobs:
+  maquinaV8:
+    name: maquinaV8
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+
+    steps:
+      - name: "00 - Preparar directorios de trabajo"
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/maquinaV8/logs /tmp/maquinaV8/art/screens
+
+      - name: "00b - Restaurar progreso guardado (si existe)"
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/maquinaV8/restored_persist
+          if git ls-remote --heads origin "${BACKUP_BRANCH}" | grep -q "${BACKUP_BRANCH}"; then
+            git clone --depth=1 --branch "${BACKUP_BRANCH}" "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/maquinaV8/backup_repo || true
+            LATEST="$(ls -1t /tmp/maquinaV8/backup_repo/progreso_*.tar.gz 2>/dev/null | head -1 || true)"
+            if [ -n "${LATEST:-}" ]; then
+              tar -xzf "$LATEST" -C /tmp/maquinaV8/restored_persist
+              echo "Restaurado: $(basename "$LATEST")"
+            fi
+          fi
+
+      - name: "01 - Informacion del hardware y del sistema"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq || true
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pciutils usbutils >/dev/null 2>&1 || true
+          set +e
+          {
+            echo "===== uname -a ====="; uname -a
+            echo; echo "===== /etc/os-release ====="; cat /etc/os-release
+            echo; echo "===== lscpu ====="; lscpu
+            echo; echo "===== free -h ====="; free -h
+            echo; echo "===== lsblk ====="; lsblk
+            echo; echo "===== df -h ====="; df -h
+            echo; echo "===== lspci ====="; lspci 2>&1 || echo "lspci no disponible"
+            echo; echo "===== lsusb ====="; lsusb 2>&1 || echo "lsusb no disponible (el runner no expone bus USB)"
+            echo; echo "===== /dev/dri (GPU) ====="; (ls -l /dev/dri 2>&1 || echo "/dev/dri no existe: sin GPU fisica")
+            echo; echo "===== nvidia-smi ====="; (nvidia-smi 2>&1 || echo "Sin GPU NVIDIA")
+          } | tee /tmp/maquinaV8/art/hardware.txt
+
+      - name: "02 - Instalar Openbox, Xorg virtual, tint2, Thunar y temas"
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            xvfb openbox tint2 thunar xterm feh \
+            xfce4-panel xfce4-whiskermenu-plugin xfconf \
+            dbus-x11 x11-utils x11-xserver-utils xdotool wmctrl scrot imagemagick \
+            xdg-utils desktop-file-utils shared-mime-info \
+            fonts-dejavu-core fonts-liberation \
+            adwaita-icon-theme hicolor-icon-theme gnome-themes-extra breeze-icon-theme \
+            mesa-utils mesa-vulkan-drivers vulkan-tools vainfo libgl1-mesa-dri libegl-mesa0 \
+            pulseaudio pulseaudio-utils xclip \
+            jq curl wget unzip gnupg ca-certificates python3 \
+            libnotify4 libsecret-1-0 libxss1 libgbm1 libasound2t64 tmate >/dev/null
+          mkdir -p ~/.config/gtk-3.0 ~/.config/openbox ~/.local/share/applications ~/.local/bin
+          cat > ~/.config/gtk-3.0/settings.ini <<'EOF'
+          [Settings]
+          gtk-theme-name=Adwaita
+          gtk-icon-theme-name=Adwaita
+          gtk-font-name=DejaVu Sans 10
+          EOF
+          cp /etc/xdg/openbox/rc.xml ~/.config/openbox/rc.xml
+          cp /etc/xdg/openbox/menu.xml ~/.config/openbox/menu.xml.por-defecto
+
+      - name: "02b - Crear el segundo disco (Disco2)"
+        env:
+          DISCO2_GB: ${{ inputs.disco2_gb }}
+        run: |
+          set -euo pipefail
+          GB="${DISCO2_GB:-20}"
+          case "$GB" in ''|*[!0-9]*) GB=20 ;; esac
+          BASE_IMG=/
+          libre() { df -BG --output=avail "$1" | tail -1 | tr -dc '0-9'; }
+          if [ -d /mnt ] && [ "$(libre /mnt)" -gt "$(libre /)" ]; then BASE_IMG=/mnt; fi
+          MAX=$(( $(libre "$BASE_IMG") - 8 ))
+          [ "$GB" -gt "$MAX" ] && GB="$MAX"
+          if [ "$GB" -lt 1 ]; then echo "::warning::Sin espacio para el segundo disco"; exit 0; fi
+          IMG="${BASE_IMG%/}/disco2.img"
+          sudo truncate -s "${GB}G" "$IMG"
+          sudo mkfs.ext4 -q -F -L Disco2 "$IMG"
+          sudo mkdir -p /media/disco2
+          sudo mount -o loop "$IMG" /media/disco2
+          sudo chown "$(id -u):$(id -g)" /media/disco2
+          mkdir -p "${PERSIST_DIR}"
+          if [ -d /tmp/maquinaV8/restored_persist ] && [ -n "$(ls -A /tmp/maquinaV8/restored_persist 2>/dev/null)" ]; then
+            cp -a /tmp/maquinaV8/restored_persist/. "${PERSIST_DIR}/"
+          fi
+          ln -sfn /media/disco2 "$HOME/Disco2"
+          ln -sfn "${PERSIST_DIR}" "$HOME/Persistente"
+          mkdir -p ~/.config/gtk-3.0
+          echo "file:///media/disco2 Disco2" >> ~/.config/gtk-3.0/bookmarks
+          echo "file://${PERSIST_DIR} Persistente" >> ~/.config/gtk-3.0/bookmarks
+          sudo tee /usr/local/bin/guardar-progreso > /dev/null <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /media/disco2/persist /tmp/maquinaV8/manual_backups
+          OUT="/tmp/maquinaV8/manual_backups/progreso_$(date +%Y%m%d_%H%M%S).tar.gz"
+          tar -czf "$OUT" -C /media/disco2/persist .
+          echo "Snapshot local: $OUT"
+          EOF
+          sudo chmod +x /usr/local/bin/guardar-progreso
+          df -h / /media/disco2 | tee /tmp/maquinaV8/art/discos.txt
+
+      - name: "03 - Instalar OpenCode (script oficial)"
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/v2/install | bash > /tmp/maquinaV8/logs/opencode_install.log 2>&1 || { cat /tmp/maquinaV8/logs/opencode_install.log; exit 1; }
+          OPENCODE_BIN="$(find "$HOME/.opencode/bin" -maxdepth 1 -type f -perm -u+x | head -1)"
+          sudo ln -sf "$OPENCODE_BIN" /usr/local/bin/opencode
+          opencode --version | tee /tmp/maquinaV8/art/opencode_version.txt
+
+      - name: "04 - Instalar Freebuff (CLI oficial + escritorio)"
+        run: |
+          set -euo pipefail
+          sudo npm install -g freebuff@latest --no-fund --no-audit > /tmp/maquinaV8/logs/freebuff_npm.log 2>&1 || tail -20 /tmp/maquinaV8/logs/freebuff_npm.log
+          freebuff -v > /tmp/maquinaV8/art/freebuff_version.txt 2>&1 || true
+          cd /tmp/maquinaV8
+          curl -fL -o freebuff.deb "https://freebuff.com/api/desktop/download/linux" \
+            || curl -fL -o freebuff.deb "https://freebuff.ai/api/desktop/download/linux"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/maquinaV8/freebuff.deb >/dev/null
+          FB_PKG="$(dpkg-query -W -f='${Package}\n' | grep -i freebuff | head -1)"
+          BIN_REAL=""
+          FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1)"
+          if [ -n "${FB_DESKTOP:-}" ] && [ -r "$FB_DESKTOP" ]; then
+            for cand in $(awk -F'=' '/^Exec=/{print $2; exit}' "$FB_DESKTOP" | tr -d '"'); do
+              case "$cand" in -*) continue ;; esac
+              if [ -x "$cand" ]; then BIN_REAL="$cand"; break; fi
+            done
+          fi
+          dpkg -L "$FB_PKG" 2>/dev/null | grep -E '\.png$' | head -1 > /tmp/maquinaV8/fb_icon.txt || true
+          sudo tee /usr/local/bin/freebuff-desktop > /dev/null <<EOF
+          #!/bin/sh
+          APP=""
+          if [ -x "$BIN_REAL" ]; then
+            APP="$BIN_REAL"
+          else
+            for c in freebuff-desktop freebuff Freebuff; do
+              if command -v "\$c" >/dev/null 2>&1; then APP="\$(command -v "\$c")"; break; fi
+            done
+          fi
+          [ -z "\$APP" ] && exit 127
+          if grep -qa -E 'Electron|ELECTRON_RUN_AS_NODE' "\$APP" 2>/dev/null; then
+            exec "\$APP" --no-sandbox --disable-gpu --disable-dev-shm-usage "\$@"
+          fi
+          exec "\$APP" "\$@"
+          EOF
+          sudo chmod +x /usr/local/bin/freebuff-desktop
+
+      - name: "05 - Instalar GNOME Software con backend Flatpak y Flathub"
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            gnome-software gnome-software-plugin-flatpak flatpak >/dev/null
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak update --appstream -y > /tmp/maquinaV8/logs/flatpak_appstream.log 2>&1 || true
+
+      - name: "06 - Instalar Google Chrome"
+        run: |
+          set -euo pipefail
+          curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/maquinaV8/chrome.deb
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/maquinaV8/chrome.deb >/dev/null
+          sudo chmod 4755 /opt/google/chrome/chrome-sandbox || true
+
+      - name: "07 - Instalar Selkies (instalador oficial)"
+        run: |
+          set -euo pipefail
+          curl -fsSL https://docs.selkies.io/install.sh -o /tmp/maquinaV8/selkies_install.sh
+          sh /tmp/maquinaV8/selkies_install.sh > /tmp/maquinaV8/logs/selkies_install.log 2>&1 || { cat /tmp/maquinaV8/logs/selkies_install.log; exit 1; }
+
+      - name: "08 - Crear accesos directos y generar el menu de Openbox"
+        run: |
+          set -euo pipefail
+          cat > ~/.local/share/applications/opencode.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=OpenCode
+          Exec=opencode
+          Icon=utilities-terminal
+          Terminal=true
+          Categories=Development;IDE;
+          EOF
+          ICON_PATH="$(cat /tmp/maquinaV8/fb_icon.txt 2>/dev/null || true)"
+          ICON_LINE="${ICON_PATH:+Icon=$ICON_PATH}"
+          [ -z "$ICON_LINE" ] && ICON_LINE="Icon=applications-development"
+          cat > ~/.local/share/applications/freebuff.desktop <<EOF
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Freebuff
+          Exec=/usr/local/bin/freebuff-desktop %U
+          $ICON_LINE
+          Terminal=false
+          Categories=Development;IDE;
+          EOF
+          cat > ~/.local/share/applications/terminal.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Terminal
+          Exec=xterm
+          Icon=utilities-terminal
+          Terminal=false
+          Categories=System;TerminalEmulator;
+          EOF
+          chmod 644 ~/.local/share/applications/*.desktop
+          python3 - <<'PY'
+          import os, html
+          from pathlib import Path
+          dirs = ["/usr/share/applications", os.path.expanduser("~/.local/share/applications")]
+          sections = {
+              "Internet": ["Network"],
+              "Desarrollo": ["Development", "IDE"],
+              "Sistema": ["System", "Settings", "FileManager"],
+              "Utilidades": ["Utility"],
+          }
+          apps, seen = {}, set()
+          for d in dirs:
+              p = Path(d)
+              if not p.is_dir(): continue
+              for f in sorted(p.glob("*.desktop")):
+                  ent, in_main = {}, False
+                  for ln in f.read_text(errors="ignore").splitlines():
+                      s = ln.strip()
+                      if s.startswith("["): in_main = (s == "[Desktop Entry]"); continue
+                      if in_main and "=" in s and not s.startswith("#"):
+                          k, v = s.split("=", 1)
+                          ent.setdefault(k.strip(), v.strip())
+                  if ent.get("Type") != "Application" or f.stem in seen: continue
+                  seen.add(f.stem)
+                  name = ent.get("Name") or f.stem
+                  cmd = " ".join(ent.get("Exec", "").split())
+                  if not cmd: continue
+                  for code in ("%U", "%u", "%F", "%f"): cmd = cmd.replace(code, "")
+                  sec = "Otros"
+                  cats = ent.get("Categories", "").split(";")
+                  for sname, keys in sections.items():
+                      if any(c in keys for c in cats): sec = sname; break
+                  apps.setdefault(sec, []).append((name, cmd.strip()))
+          out = ['<?xml version="1.0" encoding="UTF-8"?>', '<openbox_menu xmlns="http://openbox.org/3.4/menu">', '  <menu id="root-menu" label="Aplicaciones">']
+          for sec, items in sorted(apps.items()):
+              out.append(f'    <menu id="sec-{sec.lower()}" label="{html.escape(sec)}">')
+              for name, cmd in sorted(items):
+                  out.append(f'      <item label="{html.escape(name)}"><action name="Execute"><command>{html.escape(cmd)}</command></action></item>')
+              out.append('    </menu>')
+          out += ['  </menu>', '</openbox_menu>']
+          Path(os.path.expanduser("~/.config/openbox/menu.xml")).write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+
+      - name: "08b - Preparar imagen de fondo del escritorio (del repo)"
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/maquinaV8/assets
+          WALL=/tmp/maquinaV8/assets/wallpaper.png
+          REPO_RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/wallpaper.png"
+          ORIG_RAW="https://raw.githubusercontent.com/JephMD/maquinaV8/main/wallpaper.png"
+          if curl -fsSL --max-time 30 "$REPO_RAW" -o "$WALL" && [ -s "$WALL" ]; then :
+          elif curl -fsSL --max-time 30 "$ORIG_RAW" -o "$WALL" && [ -s "$WALL" ]; then :
+          else convert -size 1280x720 gradient:'#101014-#2b2b33' "$WALL"; fi
+
+      - name: "09 - Encender escritorio, Selkies, tunel seguro y SSH"
+        id: encender
+        env:
+          CLAVE_SECRETA: ${{ secrets.ACCESS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export DISPLAY=:99
+          LOG=/tmp/maquinaV8/logs
+
+          nohup Xvfb :99 -screen 0 "${XVFB_RES}" -ac +extension GLX +extension RANDR +render -noreset > "$LOG/xvfb.log" 2>&1 &
+          for i in $(seq 1 40); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.5; done
+
+          eval "$(dbus-launch --sh-syntax)"
+          printf "export DISPLAY=:99\nexport DBUS_SESSION_BUS_ADDRESS='%s'\n" "$DBUS_SESSION_BUS_ADDRESS" > /tmp/maquinaV8/session.env
+
+          nohup openbox > "$LOG/openbox.log" 2>&1 &
+          sleep 1
+          nohup tint2 > "$LOG/tint2.log" 2>&1 &
+          sleep 1
+
+          WALL=/tmp/maquinaV8/assets/wallpaper.png
+          [ -s "$WALL" ] && feh --bg-fill "$WALL" > "$LOG/feh.log" 2>&1 || true
+
+          PW="$(head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 16)"
+          [ -n "${CLAVE_SECRETA:-}" ] && PW="$CLAVE_SECRETA"
+          printf '%s' "$PW" > /tmp/maquinaV8/session_pw.txt
+          chmod 600 /tmp/maquinaV8/session_pw.txt
+
+          SELKIES_BASIC_AUTH_USER="${ACCESS_USER}" \
+          SELKIES_BASIC_AUTH_PASSWORD="$PW" \
+          SELKIES_ENABLE_BASIC_AUTH=true \
+          SELKIES_ENCODER=h264enc \
+          SELKIES_RATE_CONTROL_MODE=crf \
+          SELKIES_VIDEO_CRF=22 \
+          SELKIES_FRAMERATE=30 \
+          SELKIES_VIDEO_BITRATE=8000 \
+          SELKIES_CONGESTION_CONTROL=true \
+          nohup selkies --port="${SELKIES_PORT}" --enable-https=false > "$LOG/selkies.log" 2>&1 &
+          echo $! > /tmp/maquinaV8/selkies.pid
+          sudo renice -n -10 -p "$(cat /tmp/maquinaV8/selkies.pid)" >/dev/null 2>&1 || true
+
+          SELKIES_UP=NO
+          for i in $(seq 1 90); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${SELKIES_PORT}/" || true)"
+            if [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "401" ]; then SELKIES_UP=YES; break; fi
+            sleep 1
+          done
+          [ "$SELKIES_UP" != "YES" ] && { tail -80 "$LOG/selkies.log" || true; exit 1; }
+
+          sudo curl -fsSL -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          sudo chmod +x /usr/local/bin/cloudflared
+          nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${SELKIES_PORT}" > "$LOG/cloudflared.log" 2>&1 &
+          URL=""
+          for i in $(seq 1 90); do
+            URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG/cloudflared.log" | head -1 || true)"
+            [ -n "$URL" ] && break
+            sleep 1
+          done
+          [ -z "$URL" ] && { tail -60 "$LOG/cloudflared.log" || true; exit 1; }
+          echo "$URL" > /tmp/maquinaV8/url.txt
+
+          TMATE_SSH="no disponible"
+          if command -v tmate >/dev/null 2>&1; then
+            tmate -S /tmp/tmate.sock new-session -d || true
+            if timeout 30 tmate -S /tmp/tmate.sock wait tmate-ready 2>/dev/null; then
+              TMATE_SSH="$(tmate -S /tmp/tmate.sock display -p '#{tmate_ssh}')"
+            fi
+          fi
+          echo "$TMATE_SSH" > /tmp/maquinaV8/tmate_ssh.txt
+
+          {
+            echo "## maquinaV8 encendida"
+            echo "| Dato | Valor |"
+            echo "| --- | --- |"
+            echo "| URL del escritorio | ${URL} |"
+            echo "| SSH (CMD Windows) | \`${TMATE_SSH}\` |"
+            echo "| Carpeta persistente | \`~/Persistente\` |"
+            echo "| Usuario | ${ACCESS_USER} |"
+            if [ -n "${CLAVE_SECRETA:-}" ]; then
+              echo "| Contrasena | (la de tu secret ACCESS_PASSWORD) |"
+            else
+              echo "| Contrasena | ${PW} |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "09b - DATOS DE ACCESO"
+        env:
+          CLAVE_SECRETA: ${{ secrets.ACCESS_PASSWORD }}
+        run: |
+          PW="$(cat /tmp/maquinaV8/session_pw.txt)"
+          [ -n "${CLAVE_SECRETA:-}" ] && PW="(la de tu secret ACCESS_PASSWORD)"
+          echo "URL:         $(cat /tmp/maquinaV8/url.txt)"
+          echo "SSH (CMD):   $(cat /tmp/maquinaV8/tmate_ssh.txt)"
+          echo "Persistente: $HOME/Persistente"
+          echo "Usuario:     ${ACCESS_USER}"
+          echo "Contrasena:  $PW"
+
+      - name: "12 - Subir artefacto de diagnostico"
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v5
+        with:
+          name: maquinaV8-diagnostico
+          path: /tmp/maquinaV8/art
+          retention-days: 7
+
+      - name: "13 - Sesion activa"
+        if: ${{ !cancelled() && steps.encender.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          MINS="${{ inputs.duracion_minutos }}"
+          case "$MINS" in ''|*[!0-9]*) MINS=300 ;; esac
+          [ "$MINS" -gt 350 ] && MINS=350
+          END=$(( $(date +%s) + MINS*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            sleep 30
+            pgrep -x Xvfb >/dev/null || exit 1
+          done
+
+      - name: "14 - Guardar progreso en rama de respaldo"
+        if: ${{ always() && inputs.guardar_progreso }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          [ -d "${PERSIST_DIR}" ] && [ -n "$(ls -A "${PERSIST_DIR}" 2>/dev/null)" ] || exit 0
+          STAMP="$(date +%Y%m%d_%H%M%S)"
+          WORK="/tmp/maquinaV8/backup_push"
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          git clone --depth=1 --branch "${BACKUP_BRANCH}" "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$WORK/repo" 2>/dev/null || {
+            git clone --depth=1 "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$WORK/repo"
+            git -C "$WORK/repo" checkout --orphan "${BACKUP_BRANCH}"
+            git -C "$WORK/repo" rm -rf . 2>/dev/null || true
+          }
+          tar -czf "$WORK/repo/progreso_${STAMP}.tar.gz" -C "${PERSIST_DIR}" .
+          ls -1t "$WORK/repo"/progreso_*.tar.gz 2>/dev/null | tail -n +4 | xargs -r rm -f
+          git -C "$WORK/repo" config user.name "github-actions[bot]"
+          git -C "$WORK/repo" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORK/repo" add -A
+          git -C "$WORK/repo" commit -m "backup maquinaV8 ${STAMP}" || true
+          git -C "$WORK/repo" push -u origin "HEAD:${BACKUP_BRANCH}"
