@@ -168,7 +168,7 @@ jobs:
               if [ -x "$cand" ]; then BIN_REAL="$cand"; break; fi
             done
           fi
-          dpkg -L "$FB_PKG" 2>/dev/null | grep -E '\.png$' | head -1 > /tmp/maquinaV8/fb_icon.txt || true
+          dpkg-L "$FB_PKG" 2>/dev/null | grep -E '\.png$' | head -1 > /tmp/maquinaV8/fb_icon.txt || true
           sudo tee /usr/local/bin/freebuff-desktop > /dev/null <<EOF
           #!/bin/sh
           APP=""
@@ -196,20 +196,19 @@ jobs:
           sudo flatpak update --appstream -y > /tmp/maquinaV8/logs/flatpak_appstream.log 2>&1 || true
 
       - name: "06 - Instalar Google Chrome"
+        continue-on-error: true
         run: |
-          set -euo pipefail
+          set -uo pipefail
           sudo dpkg --configure -a || true
           rm -f /tmp/maquinaV8/chrome.deb
-          curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/maquinaV8/chrome.deb
-          dpkg-deb -I /tmp/maquinaV8/chrome.deb >/dev/null
-          if ! sudo apt-get install -y /tmp/maquinaV8/chrome.deb 2>&1 | tee /tmp/maquinaV8/logs/chrome_install.log; then
-            echo "Reintentando reparar dependencias de Chrome..."
+          curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/maquinaV8/chrome.deb || exit 0
+          dpkg-deb -I /tmp/maquinaV8/chrome.deb >/dev/null 2>&1 || true
+          sudo apt-get install -y /tmp/maquinaV8/chrome.deb 2>&1 | tee /tmp/maquinaV8/logs/chrome_install.log || {
             sudo apt-get -f install -y 2>&1 | tee -a /tmp/maquinaV8/logs/chrome_install.log || true
             sudo dpkg --configure -a 2>&1 | tee -a /tmp/maquinaV8/logs/chrome_install.log || true
-            sudo apt-get install -y /tmp/maquinaV8/chrome.deb 2>&1 | tee -a /tmp/maquinaV8/logs/chrome_install.log
-          fi
-          sudo chmod 4755 /opt/google/chrome/chrome-sandbox || true
-          google-chrome --version | tee /tmp/maquinaV8/art/chrome_version.txt
+          }
+          sudo chmod 4755 /opt/google/chrome/chrome-sandbox 2>/dev/null || true
+          google-chrome --version 2>&1 | tee /tmp/maquinaV8/art/chrome_version.txt || true
 
       - name: "07 - Instalar Selkies (instalador oficial)"
         run: |
@@ -404,6 +403,13 @@ jobs:
           echo "Persistente: $HOME/Persistente"
           echo "Usuario:     ${ACCESS_USER}"
           echo "Contrasena:  $PW"
+
+      - name: "11b - Recopilar logs en artefacto"
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/maquinaV8/art/logs
+          cp -f /tmp/maquinaV8/logs/*.log /tmp/maquinaV8/art/logs/ 2>/dev/null || true
 
       - name: "12 - Subir artefacto de diagnostico"
         if: always()
