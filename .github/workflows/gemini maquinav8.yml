@@ -158,7 +158,9 @@ jobs:
           cd /tmp/maquinaV8
           curl -fL -o freebuff.deb "https://freebuff.com/api/desktop/download/linux" \
             || curl -fL -o freebuff.deb "https://freebuff.ai/api/desktop/download/linux"
-          sudo apt-get install -y -qq /tmp/maquinaV8/freebuff.deb >/dev/null
+          ls -lh freebuff.deb
+          file freebuff.deb
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/maquinaV8/freebuff.deb 2>&1 | tee /tmp/maquinaV8/logs/freebuff_apt.log
           FB_PKG="$(dpkg-query -W -f='${Package}\n' | grep -i freebuff | head -1)"
           BIN_REAL=""
           FB_DESKTOP="$(dpkg-L "$FB_PKG" 2>/dev/null | grep -E '^/usr/share/applications/.*\.desktop$' | head -1)"
